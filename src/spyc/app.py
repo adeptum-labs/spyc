@@ -20,7 +20,8 @@
 
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
 from textual import work
@@ -47,6 +48,7 @@ from spyc.core.overview import Overview, build_overview
 from spyc.core.picking import Choice
 from spyc.core.printable import printable
 from spyc.core.source import DiskSource, FileSource
+from spyc.core.submodules import Submodule, submodule_of
 from spyc.core.tree_model import TreeModel
 from spyc.coverage.index import Coverage
 from spyc.coverage.reports import find_reports, load_reports
@@ -60,6 +62,7 @@ from spyc.git.changes import LineChanges
 from spyc.git.ref_source import GitRefSource
 from spyc.git.repository import Git
 from spyc.git.status import rollup
+from spyc.git.submodules import ProjectStatus, Repositories
 from spyc.git.summary import GitSummary
 from spyc.history import JumpHistory, Place
 from spyc.screens.branches import BranchesScreen, BranchPick
@@ -96,7 +99,18 @@ MARKDOWN_LIMIT = 50_000
 MAIN_VIEW_ACTIONS = frozenset({
     "find_file", "search_project", "show_outline", "find_symbol", "go_to_definition", "find_usages", "search_in_file", "goto_line", "history_back", "history_forward", "show_log", "show_file_log",
     "show_branches", "show_changes", "toggle_blame", "toggle_coverage", "show_graph", "edit", "copy_location", "overview", "toggle_sidebar", "toggle_ignored",
-    "toggle_markdown", "refresh_project", "about", "widen_sidebar", "narrow_sidebar"})
+    "toggle_markdown", "refresh_project", "about", "widen_sidebar", "narrow_sidebar", "toggle_submodule"})
+
+
+# The project a submodule was entered from, and where in it the submodule is.
+@dataclass(frozen=True)
+class OuterProject:
+    root: Path
+    submodule: str
+
+
+def revision_of(source: FileSource, submodule: Submodule | None) -> str | None:
+    return source.commit if submodule is None else source.commit_of(submodule.path)
 
 
 def _nearness(candidate: Located, current: str) -> tuple:
@@ -142,6 +156,7 @@ class SpycApp(App):
         Binding("full_stop", "toggle_ignored", "Ignored", show=False),
         Binding("r", "toggle_markdown", "Rendered", show=False),
         Binding("R", "refresh_project", "Refresh", show=False),
+        Binding("S", "toggle_submodule", "Submodule", show=False),
     ]
 
     def __init__(self, project_root: Path, start: Location | None = None, store: StateStore | None = None,
@@ -158,13 +173,13 @@ class SpycApp(App):
         self._sidebar_width = int(self.store.get("sidebar_width", SIDEBAR_WIDTH))
         self.history = JumpHistory()
         self.overview: Overview | None = None
-        self.git = Git(project_root)
+        self.repositories = Repositories(project_root)
         self.git_enabled = True
         self._git_seen = False
         self._git_slow = False
         self._git_summary: GitSummary | None = None
         self._open_after_listing: Location | None = None
-        self._git_files: dict[str, str] = {}
+        self._git_status = ProjectStatus({}, {})
         self._blame_on = False
         self._start_location = start
         self._max_files = max_files
@@ -181,6 +196,12 @@ class SpycApp(App):
         self._show_ignored = False
         self._index_generation = 0
         self._last_query = ""
+        self._outer_projects: list[OuterProject] = []
+        self._reveal_after_listing: str | None = None
+
+    @property
+    def git(self) -> Git:
+        return self.repositories.main
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "about" and (self._claude is None or not self.source.editable):
@@ -235,7 +256,6 @@ class SpycApp(App):
         self.set_interval(RELOAD_INTERVAL, self._check_for_changes)
         self.set_interval(GIT_INTERVAL, self._poll_git)
         self._reload_index()
-        self._refresh_git()
         self._look_for_claude()
         start = self._start_location
         if start is not None and (self.project_root / start.path).is_file():
@@ -254,7 +274,8 @@ class SpycApp(App):
     @work(thread=True, exclusive=True, group="index", exit_on_error=False)
     def _load_index(self, generation: int, show_ignored: bool, source: FileSource) -> None:
         index = source.list_files(show_ignored, self._max_files)
-        self.call_from_thread(self._index_ready, generation, index, TreeModel(index.paths), build_overview(index, source),
+        self.call_from_thread(self._index_ready, generation, index, TreeModel(index.paths, index.submodules),
+                              build_overview(index, source),
                               PathMatcher(index.paths))
 
     # The definitions and the facts for the graph are read in the background after
@@ -402,6 +423,11 @@ class SpycApp(App):
         if generation != self._index_generation:
             return
         self.overview, self._matcher, self._paths = overview, matcher, index.paths
+        # Git is first asked once the files are listed, as only then are the
+        # submodules known whose state belongs to that of the project.
+        if self.source.editable:
+            self.repositories = Repositories(self.project_root, index.submodules)
+            self._refresh_git()
         self._index_symbols(generation, index.paths)
         if self.source.editable:
             self._coverage_loading = True
@@ -415,6 +441,7 @@ class SpycApp(App):
         code = self._code
         start = self._start_location
         focus = code.display_path if code.document is not None else (start.path if start else "")
+        focus, self._reveal_after_listing = self._reveal_after_listing or focus, None
         if focus:
             self._tree.reveal(focus)
         if self._open_after_listing is not None:
@@ -436,13 +463,15 @@ class SpycApp(App):
     @work(thread=True, exclusive=True, group="git-status", exit_on_error=False)
     def _load_git_status(self) -> None:
         started = time.monotonic()
-        status = self.git.status()
-        summary = None if status is None else self.git.summary(status)
-        directories = None if status is None else rollup(status)
+        repositories = self.repositories
+        status = repositories.status()
+        summary = None if status is None else replace(
+            repositories.main.summary(status.files), submodules=len(repositories.submodules), moved=len(status.submodules))
+        directories = None if status is None else rollup(status.files)
         slow = time.monotonic() - started > SLOW_GIT_SECONDS
         self.call_from_thread(self._git_status_ready, status, summary, directories, slow)
 
-    def _git_status_ready(self, status: dict[str, str] | None, summary: GitSummary | None,
+    def _git_status_ready(self, status: ProjectStatus | None, summary: GitSummary | None,
                           directories: dict[str, str] | None, slow: bool) -> None:
         if not self.source.editable:
             return
@@ -450,12 +479,12 @@ class SpycApp(App):
         if status is None:
             self.git_enabled = self._git_seen
             return
-        changed = not self._git_seen or status != self._git_files
-        self._git_seen, self._git_files, self._git_summary = True, status, summary
+        changed = not self._git_seen or status != self._git_status
+        self._git_seen, self._git_status, self._git_summary = True, status, summary
         self._overview_pane.show_git(summary)
         self._show_title()
         if changed:
-            self._tree.set_status(status, directories)
+            self._tree.set_status(status.files, directories, status.submodules)
             self._refresh_changes()
             self._refresh_blame()
 
@@ -468,11 +497,12 @@ class SpycApp(App):
         if code.changes is None:
             code.set_changes(LineChanges())
         path = code.display_path
-        self._load_changes(path, len(code.document.lines), self._git_files.get(path) == "?")
+        self._load_changes(path, len(code.document.lines), self._git_status.files.get(path) == "?")
 
     @work(thread=True, exclusive=True, group="git-changes", exit_on_error=False)
     def _load_changes(self, path: str, line_count: int, untracked: bool) -> None:
-        changes = LineChanges.everything(line_count) if untracked else self.git.line_changes(path)
+        git, relative, _ = self.repositories.resolve(path)
+        changes = LineChanges.everything(line_count) if untracked else git.line_changes(relative)
         self.call_from_thread(self._changes_ready, path, changes)
 
     def _changes_ready(self, path: str, changes: LineChanges | None) -> None:
@@ -540,9 +570,14 @@ class SpycApp(App):
         document = code.document
         if document is not None:
             language = document.language.name if document.language else None
-            extra = " · ".join(part for part in (code.match_status, self._coverage_status(code)) if part)
+            parts = (self._submodule_status(code.display_path), code.match_status, self._coverage_status(code))
+            extra = " · ".join(part for part in parts if part)
             self._status.show(code.display_path, language, code.cursor_row, code.cursor_column,
                               len(document.lines), extra)
+
+    def _submodule_status(self, path: str) -> str:
+        submodule = submodule_of(path, self.overview.submodules) if self.overview else None
+        return "" if submodule is None else f"in {submodule.path}"
 
     def action_find_file(self) -> None:
         if self._matcher is None:
@@ -682,11 +717,15 @@ class SpycApp(App):
         if code.document is None:
             self.notify("Open a file to see its history")
             return
-        self.push_screen(LogScreen(self.git, code.display_path, self.source.commit), self._location_chosen)
+        git, relative, submodule = self.repositories.resolve(code.display_path)
+        self.push_screen(LogScreen(git, relative, revision_of(self.source, submodule)),
+                         self._location_chosen_in(submodule))
 
     def action_show_changes(self) -> None:
         if self._in_git() and not self._needs_working_tree("Showing the working-tree changes"):
-            self.push_screen(ChangesScreen(lambda: self.git.working_diff(self._untracked_files())), self._location_chosen)
+            repositories = self.repositories
+            self.push_screen(ChangesScreen(lambda: repositories.working_diff(self._untracked_files())),
+                             self._location_chosen)
 
     def action_show_branches(self) -> None:
         if self._in_git():
@@ -719,7 +758,6 @@ class SpycApp(App):
     def _leave_branch(self) -> None:
         self._comparison = None
         self._switch_source(self._disk, self._disk_symbols)
-        self._refresh_git()
 
     def _switch_source(self, source: FileSource, symbols: SymbolIndex) -> None:
         if isinstance(self.source, GitRefSource):
@@ -730,7 +768,7 @@ class SpycApp(App):
         self.history = JumpHistory()
         self._show_no_file()
         if not source.editable:
-            self._git_files = {}
+            self._git_status = ProjectStatus({}, {})
             self._tree.set_status({}, {})
         self._overview_pane.show_git(self._git_summary if source.editable else None)
         self._show_title()
@@ -747,12 +785,69 @@ class SpycApp(App):
         self.action_overview()
 
     def _show_title(self) -> None:
+        name = self._project_name()
         if self.source.editable:
             summary = self._git_summary
-            self.sub_title = printable(f"{self.project_root}  ⎇ {summary.branch}" if summary and summary.branch
-                                       else str(self.project_root))
+            self.sub_title = printable(f"{name}  ⎇ {summary.branch}" if summary and summary.branch else name)
         else:
-            self.sub_title = printable(f"{self.project_root}  ⎇ {self.source.ref} @ {self.source.commit[:7]} (read-only)")
+            self.sub_title = printable(f"{name}  ⎇ {self.source.ref} @ {self.source.commit[:7]} (read-only)")
+
+    def _project_name(self) -> str:
+        if not self._outer_projects:
+            return str(self.project_root)
+        return " › ".join([str(self._outer_projects[0].root), *(outer.submodule for outer in self._outer_projects)])
+
+    # A submodule is entered as a project of its own, with its own log, branches
+    # and graph, and left again for the project around it. The open file goes
+    # along both ways.
+    def action_toggle_submodule(self) -> None:
+        if self._needs_working_tree("Entering a submodule"):
+            return
+        submodule = self._submodule_at_hand()
+        if submodule is not None and not submodule.checked_out:
+            self.notify(f"{printable(submodule.path)} is not checked out; run git submodule update --init", markup=False)
+        elif submodule is not None:
+            self._enter_submodule(submodule)
+        elif self._outer_projects:
+            self._leave_submodule()
+        else:
+            self.notify("Select a submodule in the tree, or open a file in one")
+
+    def _submodule_at_hand(self) -> Submodule | None:
+        submodules = self.overview.submodules if self.overview else ()
+        node = self._tree.cursor_node
+        entry = node.data if self._tree.has_focus and node is not None else None
+        if entry is not None:
+            return entry.submodule or submodule_of(entry.path, submodules)
+        code = self._code
+        return submodule_of(code.display_path, submodules) if code.document is not None else None
+
+    def _enter_submodule(self, submodule: Submodule) -> None:
+        self._outer_projects.append(OuterProject(self.project_root, submodule.path))
+        code = self._code
+        inside = code.document is not None and code.display_path.startswith(f"{submodule.path}/")
+        self._switch_project(self.project_root / submodule.path,
+                             code.display_path[len(submodule.path) + 1:] if inside else None)
+
+    def _leave_submodule(self) -> None:
+        outer = self._outer_projects.pop()
+        code = self._code
+        path = f"{outer.submodule}/{code.display_path}" if code.document is not None else None
+        self._switch_project(outer.root, path)
+        self._reveal_after_listing = None if path else outer.submodule
+
+    def _switch_project(self, root: Path, path: str | None) -> None:
+        self.project_root = root
+        self.repositories = Repositories(root)
+        self._disk = DiskSource(root)
+        self._disk_symbols = SymbolIndex(root, default_cache_path(root), self._disk)
+        self._answers = AnswerCache(cache_path(root, "claude"))
+        self.git_enabled, self._git_seen, self._git_summary = True, False, None
+        self._git_status = ProjectStatus({}, {})
+        self._comparison, self.overview = None, None
+        self._tree.set_status({}, {})
+        self._open_after_listing = None if path is None else Location(path)
+        self._switch_source(self._disk, self._disk_symbols)
 
     def _needs_working_tree(self, what: str) -> bool:
         if not self.source.editable:
@@ -777,11 +872,12 @@ class SpycApp(App):
             return
         if code.blame is None:
             code.set_blame([])
-        self._load_blame(code.display_path, self.source.commit)
+        self._load_blame(code.display_path, self.source)
 
     @work(thread=True, exclusive=True, group="git-blame", exit_on_error=False)
-    def _load_blame(self, path: str, revision: str | None) -> None:
-        self.call_from_thread(self._blame_ready, path, self.git.blame(path, revision))
+    def _load_blame(self, path: str, source: FileSource) -> None:
+        git, relative, submodule = self.repositories.resolve(path)
+        self.call_from_thread(self._blame_ready, path, git.blame(relative, revision_of(source, submodule)))
 
     def _blame_ready(self, path: str, lines: list[BlameLine] | None) -> None:
         code = self._code
@@ -792,14 +888,38 @@ class SpycApp(App):
         if message.hash is None:
             self.action_show_changes()
         else:
-            self.push_screen(LogScreen(self.git, focus=message.hash), self._location_chosen)
+            git, _, submodule = self.repositories.resolve(self._code.display_path)
+            self.push_screen(LogScreen(git, focus=message.hash), self._location_chosen_in(submodule))
 
     def _untracked_files(self) -> list[str]:
-        return [path for path, code in self._git_files.items() if code == "?"]
+        return [path for path, code in self._git_status.files.items() if code == "?"]
 
+    # The log of a submodule names its files from the submodule's own root.
+    def _location_chosen_in(self, submodule: Submodule | None) -> Callable[[Location | None], None]:
+        if submodule is None:
+            return self._location_chosen
+        return lambda location: self._location_chosen(
+            None if location is None else replace(location, path=f"{submodule.path}/{location.path}"))
+
+    # A submodule in a diff is a directory, which is shown in the tree.
     def _location_chosen(self, location: Location | None) -> None:
-        if location is not None:
+        if location is None:
+            return
+        if location.path in self._submodule_paths():
+            self._show_in_tree(location.path)
+        else:
             self.open_file(location.path, location.line)
+
+    def _submodule_paths(self) -> set[str]:
+        return {submodule.path for submodule in self.overview.submodules} if self.overview else set()
+
+    def _show_in_tree(self, path: str) -> None:
+        self._show_sidebar(True)
+        self._tree.reveal(path)
+        self._tree.focus()
+
+    def on_overview_pane_submodule_chosen(self, message: OverviewPane.SubmoduleChosen) -> None:
+        self._show_in_tree(message.path)
 
     def action_history_back(self) -> None:
         self._step(self.history.back)
@@ -861,10 +981,10 @@ class SpycApp(App):
 
     # Asking for a refresh also gives git another chance: it may have failed
     # once on a slow disk, or the folder may have become a repository since.
+    # Git is asked again once the files are listed.
     def action_refresh_project(self) -> None:
         self.git_enabled = True
         self._reload_index()
-        self._refresh_git()
 
     async def action_toggle_markdown(self) -> None:
         rendered, code = self._rendered, self._code

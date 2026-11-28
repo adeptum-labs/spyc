@@ -54,6 +54,7 @@ HELP_ROWS: list[tuple[str, str | None, str]] = [
     ("<", "narrow_sidebar", "Narrow the file tree"),
     (".", "toggle_ignored", "Show or hide files that git ignores"),
     ("R", "refresh_project", "Read the file list again"),
+    ("S", "toggle_submodule", "Enter the submodule selected in the tree, or the one of the open file, as a project of its own; S again goes back out"),
     ("r", "toggle_markdown", "Rendered or source view of a Markdown file"),
     ("Tab", None, "Switch between the tree and the code; in the log, between the commits and the diff"),
     ("n  N", None, "In a diff, the next or previous file; in the log, / filters by message and R reads the changes again"),

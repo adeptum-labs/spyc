@@ -310,7 +310,8 @@ async def test_a_project_without_git_has_no_git_line(project, tmp_path):
 async def test_the_directory_marks_are_worked_out_before_they_reach_the_ui_thread(git_repo, tmp_path, monkeypatch):
     calls = []
     real = FileTree.set_status
-    monkeypatch.setattr(FileTree, "set_status", lambda self, files, directories=None: calls.append(directories) or real(self, files, directories))
+    monkeypatch.setattr(FileTree, "set_status", lambda self, files, directories=None, submodules=None:
+                        calls.append(directories) or real(self, files, directories, submodules))
     (git_repo / "README.md").write_text("changed\n")
     app = make_app(git_repo, tmp_path)
     async with app.run_test(size=SIZE) as pilot:
@@ -322,8 +323,8 @@ async def test_a_slow_git_is_left_alone_on_the_timer_but_still_answers_to_r(git_
     monkeypatch.setattr(spyc.app, "GIT_INTERVAL", 0.2)
     monkeypatch.setattr(spyc.app, "SLOW_GIT_SECONDS", 0.0)
     asked = []
-    real = Git.status
-    monkeypatch.setattr(Git, "status", lambda self: asked.append(1) or real(self))
+    real = Git.status_with_submodules
+    monkeypatch.setattr(Git, "status_with_submodules", lambda self: asked.append(1) or real(self))
     app = make_app(git_repo, tmp_path)
     async with app.run_test(size=SIZE) as pilot:
         await until(pilot, lambda: asked)
