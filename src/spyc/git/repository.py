@@ -31,7 +31,7 @@ from spyc.git.branches import BRANCH_FORMAT, Branch, parse_branches
 from spyc.git.changes import LineChanges, parse_hunks
 from spyc.git.diff import DIFF_LINE_LIMIT, Diff, FileDiff, diff_of_new_file, parse_diff
 from spyc.git.log import LOG_FORMAT, Commit, parse_log
-from spyc.git.status import parse_status
+from spyc.git.status import SubmoduleChange, parse_status, parse_submodule_changes
 from spyc.git.summary import GitSummary
 
 TIMEOUT_SECONDS = 30.0
@@ -41,6 +41,10 @@ NEUTRAL_SETTINGS = ("color.ui=never", "color.diff=false", "core.quotepath=false"
                     "diff.mnemonicPrefix=false", "diff.suppressBlankEmpty=false", "log.showSignature=false")
 DIFF_OPTIONS = ("--no-ext-diff", "--no-textconv")
 NO_LAZY_FETCH_VERSION = (2, 44)
+# The files inside a submodule are asked of the submodule itself, so the
+# repository around it only says whether another commit is checked out there,
+# instead of reading those files a second time.
+SUBMODULES_BY_COMMIT = ("--ignore-submodules=dirty",)
 
 
 # Optional locks stay off so that polling never fights the user's own git
@@ -86,8 +90,16 @@ class Git:
         return result.stdout.decode("utf-8", errors="replace") if result.returncode == 0 else None
 
     def status(self) -> dict[str, str] | None:
-        output = self.run("status", "--porcelain=v2", "-z", "--untracked-files=all")
-        return None if output is None else parse_status(output)
+        found = self.status_with_submodules()
+        return None if found is None else found[0]
+
+    def status_with_submodules(self) -> tuple[dict[str, str], dict[str, SubmoduleChange]] | None:
+        output = self.run("status", "--porcelain=v2", "-z", "--untracked-files=all", *SUBMODULES_BY_COMMIT)
+        return None if output is None else (parse_status(output), parse_submodule_changes(output))
+
+    def head(self) -> str | None:
+        output = self.run("rev-parse", "--verify", "-q", "HEAD")
+        return output.strip() if output else None
 
     def log(self, limit: int = 200, skip: int = 0, path: str | None = None, grep: str | None = None,
             revisions: Sequence[str] = ()) -> list[Commit] | None:
@@ -174,24 +186,27 @@ class Git:
             return None
 
     def branch_diff(self, base: str, commit: str) -> Diff | None:
-        output = self.run("diff", "-M", *DIFF_OPTIONS, f"{base}...{commit}")
+        output = self.run("diff", "-M", *DIFF_OPTIONS, "--submodule=log", f"{base}...{commit}")
         return None if output is None else parse_diff(output)
 
     def commit_detail(self, commit: str) -> CommitDetail | None:
         message = self.run("show", "-s", "--format=%B", commit)
-        patch = self.run("show", "--format=", "--patch", *DIFF_OPTIONS, "-M", "--diff-merges=first-parent", commit)
+        patch = self.run("show", "--format=", "--patch", *DIFF_OPTIONS, "-M", "--submodule=log",
+                         "--diff-merges=first-parent", commit)
         return None if message is None or patch is None else CommitDetail(message.rstrip("\n"), parse_diff(patch))
 
     # Untracked files are not part of any git diff, so the caller names them
-    # and they are shown as wholly added.
-    def working_diff(self, untracked: Sequence[str]) -> Diff | None:
-        options = ("diff", *DIFF_OPTIONS, "-M")
-        output = self.run(*options, "HEAD")
-        if output is None:
-            output = self.run(*options, "--cached")
-        if output is None:
+    # and they are shown as wholly added. The submodules named with the paths
+    # they are at add what differs in each from its own last commit.
+    def working_diff(self, untracked: Sequence[str], submodules: Sequence[tuple[str, "Git"]] = ()) -> Diff | None:
+        diff = self._tracked_diff()
+        if diff is None:
             return None
-        diff = parse_diff(output)
+        for prefix, git in submodules:
+            inner = git._tracked_diff()
+            if inner is not None:
+                diff.files.extend(file.within(prefix) for file in inner.files)
+                diff.truncated |= inner.truncated
         shown = sum(len(file.lines) for file in diff.files)
         for path in untracked:
             if shown >= DIFF_LINE_LIMIT:
@@ -206,6 +221,13 @@ class Git:
             diff.files.append(file)
             shown += len(file.lines)
         return diff
+
+    def _tracked_diff(self) -> Diff | None:
+        options = ("diff", *DIFF_OPTIONS, "-M", "--submodule=log", *SUBMODULES_BY_COMMIT)
+        output = self.run(*options, "HEAD")
+        if output is None:
+            output = self.run(*options, "--cached")
+        return None if output is None else parse_diff(output)
 
     # Only plain files are read: a link would show the file it points to, which
     # may lie outside the project, and reading a pipe never ends.

@@ -18,6 +18,7 @@
 # Contact: info@adeptum.se
 
 
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 # From most to least significant: a directory shows the state of its child
@@ -50,6 +51,26 @@ def parse_status(output: str) -> dict[str, str]:
             if kind == "2":
                 next(fields, None)
     return status
+
+
+# What git says of a submodule: the commit the index records for it, and
+# whether another one is checked out, or files in it changed.
+@dataclass(frozen=True)
+class SubmoduleChange:
+    recorded: str
+    moved: bool
+    modified: bool
+    untracked: bool
+
+
+def parse_submodule_changes(output: str) -> dict[str, SubmoduleChange]:
+    changes = {}
+    for entry in output.split("\0"):
+        parts = entry.split(" ", 8)
+        if parts[0] == "1" and len(parts) == 9 and parts[2].startswith("S"):
+            flags = parts[2]
+            changes[parts[8]] = SubmoduleChange(parts[7], flags[1] == "C", flags[2] == "M", flags[3] == "U")
+    return changes
 
 
 def rollup(status: dict[str, str]) -> dict[str, str]:
