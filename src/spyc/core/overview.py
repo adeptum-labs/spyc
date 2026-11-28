@@ -28,6 +28,7 @@ from spyc.core.languages import detect_language
 from spyc.core.printable import printable
 from spyc.core.project import KeyFile, detect_build_systems, key_files
 from spyc.core.source import DiskSource, FileSource
+from spyc.core.submodules import Submodule
 
 STAT_LIMIT = 50_000
 README_LINES = 40
@@ -56,6 +57,7 @@ class Overview:
     languages: tuple[LanguageShare, ...]
     key_files: tuple[KeyFile, ...]
     readme: str | None
+    submodules: tuple[Submodule, ...] = ()
 
 
 # Sizing every file of a huge tree would stall the start-up for seconds, so
@@ -78,7 +80,7 @@ def build_overview(index: FileIndex, source: FileSource | None = None) -> Overvi
     return Overview(index.root.name, index.root, len(index.paths), index.truncated, len(index.paths) > STAT_LIMIT,
                     tuple(detect_build_systems(index.paths)),
                     tuple(sorted(shares, key=lambda share: (-share.size, share.name))), tuple(keys),
-                    _readme(source, keys))
+                    _readme(source, keys), index.submodules)
 
 
 def _readme(source: FileSource, keys: list[KeyFile]) -> str | None:

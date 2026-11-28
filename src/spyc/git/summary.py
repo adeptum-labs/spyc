@@ -32,6 +32,8 @@ class GitSummary:
     branch: str | None
     changed: int
     last: Commit | None
+    submodules: int = 0
+    moved: int = 0
 
 
 def summary_text(summary: GitSummary, now: float) -> Text:
@@ -45,4 +47,9 @@ def summary_text(summary: GitSummary, now: float) -> Text:
     else:
         last = summary.last
         text.append(f"last: {last.short} {age(now - last.timestamp)} {printable(last.author)} {printable(last.subject)}")
+    if summary.submodules:
+        noun = "submodule" if summary.submodules == 1 else "submodules"
+        text.append(f" · {summary.submodules} {noun}")
+        if summary.moved:
+            text.append(f" ({summary.moved} moved)", style="yellow")
     return text

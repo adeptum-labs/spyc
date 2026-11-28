@@ -23,16 +23,27 @@ import time
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
+from textual.message import Message
 from textual.widgets import Label, OptionList, Static
 from textual.widgets.option_list import Option
 
 from spyc.core.overview import Overview, summary_text
 from spyc.core.printable import printable
+from spyc.core.submodules import Submodule
 from spyc.coverage.index import Coverage
 from spyc.coverage.text import summary_text as coverage_summary
 from spyc.git.summary import GitSummary
 from spyc.git.summary import summary_text as git_summary_text
 from spyc.widgets.file_tree import FileTree
+
+
+SHORT_COMMIT = 7
+
+
+def submodule_text(submodule: Submodule) -> Text:
+    state = submodule.recorded[:SHORT_COMMIT] if submodule.checked_out else "not checked out"
+    return Text.assemble(printable(submodule.path), (f"  {state}", "dim"),
+                         (f"  {printable(submodule.url)}" if submodule.url else "", "dim"))
 
 
 class OverviewPane(VerticalScroll):
@@ -44,6 +55,11 @@ class OverviewPane(VerticalScroll):
     OverviewPane #readme { margin-top: 1; color: $text-muted; }
     """
 
+    class SubmoduleChosen(Message):
+        def __init__(self, path: str) -> None:
+            super().__init__()
+            self.path = path
+
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self._overview: Overview | None = None
@@ -54,6 +70,8 @@ class OverviewPane(VerticalScroll):
         yield Static(id="git")
         yield Label("Key files", classes="heading", id="key-files-heading")
         yield OptionList(id="key-files")
+        yield Label("Submodules", classes="heading", id="submodules-heading")
+        yield OptionList(id="submodules")
         yield Static(id="readme")
 
     def show(self, overview: Overview) -> None:
@@ -65,6 +83,10 @@ class OverviewPane(VerticalScroll):
                              for key in overview.key_files])
         options.highlighted = 0 if overview.key_files else None
         options.display = self.query_one("#key-files-heading").display = bool(overview.key_files)
+        submodules = self.query_one("#submodules", OptionList)
+        submodules.clear_options()
+        submodules.add_options([Option(submodule_text(submodule)) for submodule in overview.submodules])
+        submodules.display = self.query_one("#submodules-heading").display = bool(overview.submodules)
         readme = self.query_one("#readme", Static)
         readme.display = overview.readme is not None
         readme.update(Text(overview.readme or ""))
@@ -83,5 +105,9 @@ class OverviewPane(VerticalScroll):
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        if self._overview is not None:
+        if self._overview is None:
+            return
+        if event.option_list.id == "submodules":
+            self.post_message(self.SubmoduleChosen(self._overview.submodules[event.option_index].path))
+        else:
             self.post_message(FileTree.FileChosen(self._overview.key_files[event.option_index].path))
