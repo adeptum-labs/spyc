@@ -36,11 +36,13 @@ PREFIXES = {"add": "+", "delete": "-", "context": " "}
 DARK_STYLES = {
     "add": Style(bgcolor="#1f3d1f"), "delete": Style(bgcolor="#4a2020"), "hunk": Style(color="cyan"),
     "file": Style(bold=True, bgcolor="#2a2a3a"), "note": Style(dim=True, italic=True),
-    "info": Style(color="yellow"), "message": Style(), "context": Style(), "blank": Style()}
+    "info": Style(color="yellow"), "message": Style(), "context": Style(), "blank": Style(),
+    "commit": Style(color="bright_magenta")}
 LIGHT_STYLES = {
     "add": Style(bgcolor="#d6f5d6"), "delete": Style(bgcolor="#f7d4d4"), "hunk": Style(color="dark_cyan"),
     "file": Style(bold=True, bgcolor="#e4e4f0"), "note": Style(dim=True, italic=True),
-    "info": Style(color="dark_orange"), "message": Style(), "context": Style(), "blank": Style()}
+    "info": Style(color="dark_orange"), "message": Style(), "context": Style(), "blank": Style(),
+    "commit": Style(color="magenta")}
 CURSOR_STYLES = {True: Style(bgcolor="#3a3a3a"), False: Style(bgcolor="#e0e0e0")}
 
 

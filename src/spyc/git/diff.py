@@ -19,12 +19,16 @@
 
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 DIFF_LINE_LIMIT = 20_000
 BINARY_PROBE = 8192
 HUNK = re.compile(r"^@@ -(?P<old>\d+)(?:,\d+)? \+(?P<new>\d+)(?:,\d+)? @@")
 NO_FILE = "/dev/null"
+# How --submodule=log names a submodule whose commit changed, followed by the
+# subjects of the commits it gained (>) or lost (<).
+SUBMODULE = re.compile(r"^Submodule (?P<path>.+) (?P<range>[0-9a-f]+\.\.\.?[0-9a-f]+)(?: \((?P<note>[^)]*)\))?:?$")
+SUBMODULE_COMMITS = ("  > ", "  < ")
 
 
 @dataclass(frozen=True)
@@ -44,6 +48,9 @@ class FileDiff:
     binary: bool = False
     additions: int = 0
     deletions: int = 0
+
+    def within(self, prefix: str) -> "FileDiff":
+        return replace(self, path=f"{prefix}/{self.path}", old_path=f"{prefix}/{self.old_path}")
 
 
 @dataclass
@@ -72,14 +79,27 @@ class _Parser:
         self.old = self.new = 0
 
     def feed(self, line: str) -> bool:
+        submodule = SUBMODULE.match(line) if line.startswith("Submodule ") else None
         if line.startswith("diff --git "):
             old, new = _paths_of_header(line)
-            self.file = FileDiff(path=new, old_path=old)
-            self.diff.files.append(self.file)
-            self.in_hunk = False
+            self._start(FileDiff(path=new, old_path=old))
+        elif submodule is not None:
+            self._start(FileDiff(submodule["path"], submodule["path"], "submodule"))
+            note = f" ({submodule['note']})" if submodule["note"] else ""
+            return self._append(DiffLine("note", f"{submodule['range']}{note}", None, None))
+        elif self.file is not None and self.file.status == "submodule" and line.startswith(SUBMODULE_COMMITS):
+            gained = line.startswith(SUBMODULE_COMMITS[0])
+            self.file.additions += gained
+            self.file.deletions += not gained
+            return self._append(DiffLine("commit", line.strip(), None, None))
         elif self.file is not None:
             return self._in_hunk(line) if self.in_hunk else self._in_header(line)
         return True
+
+    def _start(self, file: FileDiff) -> None:
+        self.file = file
+        self.diff.files.append(file)
+        self.in_hunk = False
 
     def _in_header(self, line: str) -> bool:
         file = self.file
