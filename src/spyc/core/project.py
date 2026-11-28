@@ -24,6 +24,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from spyc.core.submodules import MAX_SUBMODULE_DEPTH
+
 BUILD_MARKERS = {
     "pom.xml": "Maven",
     "build.gradle": "Gradle",
@@ -62,18 +64,34 @@ class KeyFile:
     path: str
 
 
-def git_toplevel(directory: Path) -> Path | None:
+def _rev_parse(directory: Path, option: str) -> Path | None:
     try:
-        result = subprocess.run(["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
-                                capture_output=True, text=True)
+        result = subprocess.run(["git", "-C", str(directory), "rev-parse", option], capture_output=True, text=True)
     except OSError:
         return None
-    return Path(result.stdout.strip()) if result.returncode == 0 else None
+    found = result.stdout.strip()
+    return Path(found) if result.returncode == 0 and found else None
+
+
+def git_toplevel(directory: Path) -> Path | None:
+    return _rev_parse(directory, "--show-toplevel")
+
+
+# A submodule opens as part of the project that holds it, and that one as
+# part of its own, up to the outermost.
+def outermost_toplevel(directory: Path) -> Path | None:
+    toplevel = git_toplevel(directory)
+    for _ in range(MAX_SUBMODULE_DEPTH):
+        around = None if toplevel is None else _rev_parse(toplevel, "--show-superproject-working-tree")
+        if around is None:
+            break
+        toplevel = around
+    return toplevel
 
 
 def find_root(start: Path) -> Path:
     directory = (start if start.is_dir() else start.parent).resolve()
-    toplevel = git_toplevel(directory)
+    toplevel = outermost_toplevel(directory)
     if toplevel is not None:
         return toplevel
     for candidate in (directory, *directory.parents):
