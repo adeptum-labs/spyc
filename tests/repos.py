@@ -47,3 +47,25 @@ def make_repo(root: Path, files: dict[str, str]) -> Path:
     git(root, "add", ".")
     git(root, "commit", "-q", "-m", "Initial commit")
     return root
+
+
+# Local paths as submodule URLs are refused by git unless the file protocol is allowed.
+def add_submodule(root: Path, url: Path, path: str) -> None:
+    git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(url), path)
+
+
+# A project with a submodule that has one of its own, checked out at
+# vendor/lib, and a second one at ext/other that was never initialized.
+def make_superproject(base: Path) -> Path:
+    nested = make_repo(base / "nested", {"n.txt": "nested\n"})
+    lib = make_repo(base / "lib", {"a.txt": "a\n", "src/lib.py": "def lib():\n    return 1\n"})
+    add_submodule(lib, nested, "deps/nested")
+    git(lib, "commit", "-q", "-m", "Add nested")
+    other = make_repo(base / "other", {"o.txt": "other\n"})
+    root = make_repo(base / "super", {"README.md": "# Super\n", "s.py": "print(1)\n"})
+    add_submodule(root, lib, "vendor/lib")
+    add_submodule(root, other, "ext/other")
+    git(root, "commit", "-q", "-m", "Add submodules")
+    git(root, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init", "--recursive")
+    git(root, "submodule", "deinit", "-q", "ext/other")
+    return root

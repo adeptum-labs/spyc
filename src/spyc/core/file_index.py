@@ -23,12 +23,15 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from spyc.core.submodules import MAX_SUBMODULE_DEPTH, Submodule, gitlinks, parse_gitmodules
+
 MAX_INDEXED_FILES = 200_000
 SKIPPED_DIRECTORIES = frozenset({
     ".git", ".hg", ".svn", "node_modules", "target", "build", "dist", "out", "__pycache__",
     ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache", ".gradle", ".idea", ".next",
 })
 GIT_METADATA = frozenset({".git"})
+SYMLINK = "120000"
 
 
 @dataclass(frozen=True)
@@ -36,13 +39,17 @@ class FileIndex:
     root: Path
     paths: tuple[str, ...]
     truncated: bool
+    submodules: tuple[Submodule, ...] = ()
 
 
+# Submodules are found from git also when the ignored files are shown, as the
+# walk of the disk cannot tell a submodule from any other directory.
 def build_index(root: Path, show_ignored: bool = False, limit: int = MAX_INDEXED_FILES) -> FileIndex:
-    paths = None if show_ignored else _git_files(root)
-    if paths is None:
+    listed = _git_files(root, MAX_SUBMODULE_DEPTH)
+    paths, submodules = listed if listed is not None else (None, [])
+    if paths is None or show_ignored:
         paths = _walk_files(root, limit + 1, GIT_METADATA if show_ignored else SKIPPED_DIRECTORIES)
-    return FileIndex(root, tuple(sorted(paths[:limit])), truncated=len(paths) > limit)
+    return FileIndex(root, tuple(sorted(paths[:limit])), len(paths) > limit, tuple(submodules))
 
 
 def _git_lines(root: Path, *arguments: str) -> list[str] | None:
@@ -53,31 +60,51 @@ def _git_lines(root: Path, *arguments: str) -> list[str] | None:
     return [path for path in result.stdout.decode("utf-8", errors="replace").split("\0") if path]
 
 
-GITLINK = "160000"
-SYMLINK = "120000"
+# The files of the repository at root and of every submodule that is checked
+# out in it, down to the given depth, with the submodules they are in.
+def _git_files(root: Path, depth: int) -> tuple[list[str], list[Submodule]] | None:
+    listed = _repository_files(root)
+    if listed is None:
+        return None
+    files, links = listed
+    submodules = _submodules(root, links)
+    for submodule in list(submodules) if depth > 1 else ():
+        inner = _git_files(root / submodule.path, depth - 1) if submodule.checked_out else None
+        if inner is not None:
+            files += (f"{submodule.path}/{path}" for path in inner[0])
+            submodules += (nested.within(submodule.path) for nested in inner[1])
+    return files, submodules
 
 
 # `--cached` still lists files deleted from the working tree, and lists a
 # conflicted file once per stage, so both are filtered out here. Submodules,
 # nested repositories and links to directories are directories, not files.
-def _git_files(root: Path) -> list[str] | None:
+def _repository_files(root: Path) -> tuple[list[str], dict[str, str]] | None:
     listed = _git_lines(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
     deleted = _git_lines(root, "ls-files", "-z", "--deleted")
     staged = _git_lines(root, "ls-files", "-z", "--stage")
     if listed is None or deleted is None or staged is None:
         return None
-    gone = set(deleted)
-    gone.update(path for path, mode in (_stage_entry(entry) for entry in staged) if _is_directory(root, path, mode))
-    return [path for path in dict.fromkeys(listed) if path not in gone and not path.endswith("/")]
+    entries = [_stage_entry(entry) for entry in staged]
+    links = gitlinks(entries)
+    gone = set(deleted) | links.keys()
+    gone.update(path for path, mode, _ in entries if mode == SYMLINK and (root / path).is_dir())
+    return [path for path in dict.fromkeys(listed) if path not in gone and not path.endswith("/")], links
 
 
-def _stage_entry(entry: str) -> tuple[str, str]:
+def _stage_entry(entry: str) -> tuple[str, str, str]:
     meta, _, path = entry.partition("\t")
-    return path, meta.split(" ", 1)[0]
+    mode, oid, _ = meta.split(" ", 2)
+    return path, mode, oid
 
 
-def _is_directory(root: Path, path: str, mode: str) -> bool:
-    return mode == GITLINK or (mode == SYMLINK and (root / path).is_dir())
+def _submodules(root: Path, links: dict[str, str]) -> list[Submodule]:
+    if not links:
+        return []
+    configured = parse_gitmodules("\0".join(_git_lines(root, "config", "-z", "--file", ".gitmodules",
+                                                         "--get-regexp", r"^submodule\.") or []))
+    return [Submodule(path, *configured.get(path, (path, None)), oid, (root / path / ".git").exists())
+            for path, oid in sorted(links.items())]
 
 
 # Directory symlinks are never entered, so a link back to an ancestor cannot loop.
