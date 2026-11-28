@@ -28,8 +28,11 @@ from spyc.core.printable import printable
 from spyc.core.tree_model import Entry, TreeModel
 from spyc.coverage.text import percent_style, percent_text
 from spyc.git.status import rollup
+from spyc.git.submodules import SubmoduleState
 
 STATUS_STYLES = {"M": "yellow", "A": "green", "D": "red", "R": "cyan", "?": "bright_black", "U": "bold red"}
+SUBMODULE_MARK = "⧉"
+SHORT_COMMIT = 7
 
 
 class FileTree(Tree[Entry]):
@@ -55,6 +58,7 @@ class FileTree(Tree[Entry]):
         self._directory_status: dict[str, str] = {}
         self._file_coverage: dict[str, float] = {}
         self._directory_coverage: dict[str, float] = {}
+        self._submodule_states: dict[str, SubmoduleState] = {}
 
     def set_coverage(self, files: dict[str, float], directories: dict[str, float]) -> None:
         self._file_coverage, self._directory_coverage = files, directories
@@ -62,9 +66,11 @@ class FileTree(Tree[Entry]):
 
     # The directories can be worked out by the caller, off the UI thread: for
     # a tree with hundreds of thousands of changes it takes seconds.
-    def set_status(self, files: dict[str, str], directories: dict[str, str] | None = None) -> None:
+    def set_status(self, files: dict[str, str], directories: dict[str, str] | None = None,
+                   submodules: dict[str, SubmoduleState] | None = None) -> None:
         self._file_status = files
         self._directory_status = rollup(files) if directories is None else directories
+        self._submodule_states = submodules or {}
         self._relabel(self.root)
 
     def _relabel(self, node: TreeNode[Entry]) -> None:
@@ -81,7 +87,21 @@ class FileTree(Tree[Entry]):
         percent = (self._directory_coverage if entry.is_dir else self._file_coverage).get(entry.path)
         if percent is not None:
             label.append(f" {percent_text(percent)}", style=percent_style(percent))
+        if entry.submodule is not None:
+            self._mark_submodule(label, entry)
         return label
+
+    # A submodule shows the commit that is checked out in it, and how far that
+    # is from the one recorded for it when they differ.
+    def _mark_submodule(self, label: Text, entry: Entry) -> None:
+        submodule = entry.submodule
+        if not submodule.checked_out:
+            label.append(f" {SUBMODULE_MARK} not checked out", style="dim")
+            return
+        state = self._submodule_states.get(entry.path)
+        label.append(f" {SUBMODULE_MARK} {(state.commit if state else submodule.recorded)[:SHORT_COMMIT]}", style="dim")
+        if state is not None:
+            label.append(f" {moved_text(state)}", style="yellow")
 
     def load(self, model: TreeModel) -> None:
         self._model = model
@@ -149,3 +169,8 @@ class FileTree(Tree[Entry]):
             node.collapse()
         elif node.parent is not None and node.parent is not self.root:
             self.move_cursor(node.parent)
+
+
+def moved_text(state: SubmoduleState) -> str:
+    parts = [f"↑{state.ahead}" if state.ahead else "", f"↓{state.behind}" if state.behind else ""]
+    return "".join(parts) or "moved"

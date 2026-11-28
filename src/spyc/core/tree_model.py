@@ -19,7 +19,9 @@
 
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+
+from spyc.core.submodules import Submodule
 
 
 @dataclass(frozen=True)
@@ -27,23 +29,35 @@ class Entry:
     name: str
     path: str
     is_dir: bool
+    submodule: Submodule | None = None
 
 
+# A submodule is a directory of its own even when it holds no files, as one
+# that is not checked out does not.
 class TreeModel:
-    def __init__(self, paths: Iterable[str]) -> None:
+    def __init__(self, paths: Iterable[str], submodules: Iterable[Submodule] = ()) -> None:
         self._children: dict[str, dict[str, Entry]] = {"": {}}
         for path in paths:
-            parent = ""
-            parts = path.split("/")
-            for index, name in enumerate(parts):
-                child = f"{parent}/{name}" if parent else name
-                siblings = self._children[parent]
-                if name not in siblings:
-                    is_dir = index < len(parts) - 1
-                    siblings[name] = Entry(name, child, is_dir)
-                    if is_dir:
-                        self._children[child] = {}
-                parent = child
+            self._add(path.split("/"), is_file=True)
+        for submodule in submodules:
+            entry = self._add(submodule.path.split("/"), is_file=False)
+            self._siblings(entry.path)[entry.name] = replace(entry, submodule=submodule)
+
+    def _add(self, parts: list[str], is_file: bool) -> Entry:
+        parent = ""
+        for index, name in enumerate(parts):
+            child = f"{parent}/{name}" if parent else name
+            siblings = self._children[parent]
+            if name not in siblings:
+                is_dir = not is_file or index < len(parts) - 1
+                siblings[name] = Entry(name, child, is_dir)
+                if is_dir:
+                    self._children[child] = {}
+            parent = child
+        return siblings[name]
+
+    def _siblings(self, path: str) -> dict[str, Entry]:
+        return self._children[path.rpartition("/")[0]]
 
     def children(self, directory: str) -> list[Entry]:
         entries = sorted(self._children.get(directory, {}).values(),
@@ -53,9 +67,9 @@ class TreeModel:
     # Java-style trees are mostly chains such as src/main/java/com/acme, which
     # would otherwise cost one keypress per level.
     def _compacted(self, entry: Entry) -> Entry:
-        while entry.is_dir and len(self._children[entry.path]) == 1:
+        while entry.is_dir and entry.submodule is None and len(self._children[entry.path]) == 1:
             (only,) = self._children[entry.path].values()
-            if not only.is_dir:
+            if not only.is_dir or only.submodule is not None:
                 break
             entry = Entry(f"{entry.name}/{only.name}", only.path, True)
         return entry
