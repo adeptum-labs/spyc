@@ -114,8 +114,8 @@ def test_reading_leaves_the_repository_untouched(source, repo):
 
 def test_a_reader_that_died_is_started_again(source):
     assert source.read("a.py", 100) is not None
-    source._process.kill()
-    source._process.wait()
+    source._processes[""].kill()
+    source._processes[""].wait()
     assert source.read("a.py", 100) == b"def foo():\n    return 2\n"
 
 

@@ -49,6 +49,9 @@ class FileSource(Protocol):
 
     def document(self, path: str) -> Document: ...
 
+    # The commit a submodule is read at, or None when its working tree is.
+    def commit_of(self, submodule: str) -> str | None: ...
+
 
 class DiskSource:
     ref = commit = None
@@ -72,3 +75,6 @@ class DiskSource:
 
     def document(self, path: str) -> Document:
         return load_document(self.root / path)
+
+    def commit_of(self, submodule: str) -> str | None:
+        return None

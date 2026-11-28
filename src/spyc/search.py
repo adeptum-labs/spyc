@@ -95,12 +95,14 @@ def _ripgrep(root: Path, query: str, regex: bool, whole_word: bool, limit: int,
 
 # git grep takes the same smart case and the same literal or pattern choice as
 # ripgrep does, and reads the commit itself, so there is no working tree to search.
+# Submodules are searched at the commits recorded for them.
 # A pattern is Perl-like first, as ripgrep's is (\d works), and only extended
 # when this git was built without PCRE.
 def _git_grep(source: FileSource, query: str, regex: bool, whole_word: bool, limit: int,
               cancellation: Cancellation) -> SearchResult:
     for flavour in ("-P", "-E") if regex else ("-F",):
-        command = ["git", "-C", str(source.root), "-c", "color.ui=never", "grep", "-z", "-n", "--column", "-I", flavour]
+        command = ["git", "-C", str(source.root), "-c", "color.ui=never", "grep", "-z", "-n", "--column", "-I",
+                   "--recurse-submodules", flavour]
         if not any(char.isupper() for char in query):
             command.append("-i")
         if whole_word:
