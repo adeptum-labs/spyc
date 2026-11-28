@@ -69,6 +69,10 @@ what the graph cannot see is described in the [wiki](https://github.com/adeptum-
   file, class or graph box, with read-only tools; only when `claude` is on the path and logged in
 - **[Coverage](https://github.com/adeptum-labs/spyc/wiki/Coverage):** LCOV, Cobertura, JaCoCo XML and Go cover
   profiles, marked in the margin and as shares in the tree and the overview
+- **Submodules:** the files of checked-out submodules are part of the tree, marked with `⧉` and the commit that is
+  checked out, with `↑` and `↓` when it is not the one recorded; blame, change marks and history come from the
+  submodule's own repository, and `S` enters one as a project of its own. A path inside a submodule opens the
+  project around it
 - **[Colors](https://github.com/adeptum-labs/spyc/wiki/Colors):** tree-sitter for the common languages, Pygments for
   the rest, in a theme chosen in the command palette
 - **Files:** `state.json` (recent files, theme, sidebar) and `spyc.log` in `$XDG_STATE_HOME/spyc`
